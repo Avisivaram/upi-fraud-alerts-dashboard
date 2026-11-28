@@ -1,4 +1,9 @@
-"""UPI Fraud Alerts dashboard.
+"""UPI Fraud Alerts dashboard, filtering on individual alert rules.
+
+An alert rule cell can list several comma-separated rules ("High Velocity, Geo Mismatch").
+This version splits each cell, so the Alert rule filter offers every rule on its own.
+Totals always count each row once. Views grouped by rule credit a row's counts to every
+rule it lists, so their per-rule figures overlap and can add up to more than the total.
 
 Run with:  streamlit run app.py
 """
@@ -27,6 +32,14 @@ SEGMENT_COLS = ["txn_source", "txn_status", "txn_type", "device", "si_flag"]
 
 # ---------- data ----------
 
+def split_rules(cell) -> list[str]:
+    """"A, B,C" -> ["A", "B", "C"]; blanks and repeats dropped; empty cell -> ["Unassigned"]."""
+    if cell is None or (isinstance(cell, float) and pd.isna(cell)):
+        return ["Unassigned"]
+    parts = [p.strip() for p in str(cell).split(",")]
+    return list(dict.fromkeys(p for p in parts if p)) or ["Unassigned"]
+
+
 @st.cache_data
 def load_data(path: Path, mtime: float) -> pd.DataFrame:
     """Read the sheet and give its columns short, consistent names (by position)."""
@@ -38,7 +51,8 @@ def load_data(path: Path, mtime: float) -> pd.DataFrame:
     df["month"] = df["month"].astype(str)
     num = [c for c in COLUMNS[8:] if not c.startswith("fpr")]
     df[num] = df[num].apply(pd.to_numeric, errors="coerce").fillna(0)
-    df["alert_rule"] = df["alert_rule"].fillna("Unassigned")
+    df["rules"] = df["alert_rule"].apply(split_rules)
+    df["alert_rule"] = df["rules"].str.join(", ")
     return df
 
 
@@ -87,7 +101,7 @@ def overall_table(df: pd.DataFrame, by: list[str]) -> pd.DataFrame:
     keys = ["total", *WINDOWS]
     counts = [f"{m}_{k}" for m in ("txn", "alerts", "fraud") for k in keys]
     if by:
-        g = df.groupby(by, as_index=False)[counts].sum()
+        g = for_group(df, by).groupby(by, as_index=False)[counts].sum()
         total = pd.DataFrame([{**{c: "" for c in by}, by[0]: "All", **df[counts].sum().to_dict()}])
         g = pd.concat([g, total], ignore_index=True)
     else:
@@ -150,7 +164,42 @@ f_status = multi("Status", "txn_status")
 f_type = multi("Type", "txn_type")
 f_device = multi("Device", "device")
 f_si = multi("SI flag", "si_flag")
-f_rule = multi("Alert rule", "alert_rule")
+ALL_RULES = sorted({r for rs in data["rules"] for r in rs})
+f_rule = st.sidebar.multiselect("Alert rule", ALL_RULES, default=ALL_RULES,
+                                help="Each rule is listed once, even when a cell holds several.")
+rule_match = st.sidebar.radio(
+    "Rows must have", ["Any of the selected rules", "All of the selected rules"], key="rule_match",
+    help="A row can list several rules. 'Any' keeps it if one of them is selected; "
+         "'All' keeps it only if it lists every selected rule.",
+)
+
+
+def rule_mask(frame: pd.DataFrame) -> pd.Series:
+    """True for rows whose rule list matches the Alert rule filter."""
+    sel = set(f_rule)
+    if not sel:
+        return pd.Series(False, index=frame.index)
+    if rule_match.startswith("All"):
+        return frame["rules"].apply(lambda rs: sel.issubset(rs))
+    return frame["rules"].apply(lambda rs: not sel.isdisjoint(rs))
+
+
+def rule_split(frame: pd.DataFrame) -> pd.DataFrame:
+    """One row per (row, selected rule): alert_rule becomes a single rule. Counts repeat across rules."""
+    out = frame.explode("rules")
+    out = out[out["rules"].isin(f_rule)].copy()
+    out["alert_rule"] = out["rules"]
+    return out
+
+
+def for_group(frame: pd.DataFrame, by) -> pd.DataFrame:
+    """Rows to group: split by rule only when grouping by alert rule."""
+    by = [by] if isinstance(by, str) else list(by)
+    return rule_split(frame) if "alert_rule" in by else frame
+
+
+RULE_OVERLAP_NOTE = ("Grouped by individual rule: a row that lists several rules counts towards each of them, "
+                     "so per-rule figures overlap and can add up to more than the total.")
 
 df = data[
     data["date"].between(pd.Timestamp(start), pd.Timestamp(end))
@@ -159,13 +208,14 @@ df = data[
     & data["txn_type"].isin(f_type)
     & data["device"].isin(f_device)
     & data["si_flag"].isin(f_si)
-    & data["alert_rule"].isin(f_rule)
+    & rule_mask(data)
 ]
 
 st.title("UPI Fraud Alerts")
 
 if df.empty:
-    st.warning("No rows match these filters. Widen the date range or add values back in the sidebar.")
+    st.warning("No rows match these filters. Widen the date range, add values back in the sidebar, "
+               "or switch the rule match to 'Any of the selected rules'.")
     st.stop()
 
 tab_dash, tab_overall, tab_device, tab_type, tab_tree, tab_time, tab_mom = st.tabs(
@@ -239,12 +289,15 @@ with tab_dash:
         st.plotly_chart(fig, width="stretch")
     with c4:
         st.subheader("Alert rules")
-        rules = group(df, "alert_rule").sort_values("alerts", ascending=False)
+        st.caption(RULE_OVERLAP_NOTE)
+        rules = group(rule_split(df), "alert_rule").sort_values("alerts", ascending=False)
+        rules["rows"] = rule_split(df).groupby("alert_rule").size().reindex(rules["alert_rule"]).values
         st.dataframe(
-            rules[["alert_rule", "alerts", "fraud", "precision", "fpr"]],
+            rules[["alert_rule", "rows", "alerts", "fraud", "precision", "fpr"]],
             hide_index=True, width="stretch",
             column_config={
                 "alert_rule": "Rule",
+                "rows": st.column_config.NumberColumn("Rows", format="%d", help="Rows that list this rule"),
                 "alerts": st.column_config.NumberColumn("Alerts", format="%d"),
                 "fraud": st.column_config.NumberColumn("Fraud", format="%d"),
                 "precision": st.column_config.ProgressColumn("Precision", format="%.3f", min_value=0, max_value=1),
@@ -270,8 +323,8 @@ with tab_dash:
     )
 
     with st.expander("Rows in view"):
-        st.dataframe(df, hide_index=True, width="stretch")
-        st.download_button("Download rows as CSV", df.to_csv(index=False).encode("utf-8"),
+        st.dataframe(df.drop(columns="rules"), hide_index=True, width="stretch")
+        st.download_button("Download rows as CSV", df.drop(columns="rules").to_csv(index=False).encode("utf-8"),
                            file_name="upi_alerts_filtered.csv", mime="text/csv")
 
     with st.expander("How the numbers are worked out"):
@@ -280,6 +333,8 @@ with tab_dash:
             "- **False positive rate (FPR)**: alerts that were not confirmed fraud ÷ all alerts.\n"
             "- **Precision**: confirmed fraud ÷ alerts (1 − FPR).\n"
             "- **Rates are recomputed from summed counts**, not averaged from the sheet's FPR columns.\n"
+            "- **Alert rules**: a cell can list several comma-separated rules. The filter keeps rows with any "
+            "(or all) of the selected rules. Per-rule views credit a row to each rule it lists, so they overlap.\n"
             "- **Data**: sample rows in the Excel file, 1 Oct to 23 Nov 2026."
         )
 
@@ -311,6 +366,8 @@ with tab_overall:
     else:
         by = [group_labels[g] for g in group_by]
         table = overall_table(df, by)
+        if "alert_rule" in by:
+            st.caption(RULE_OVERLAP_NOTE + " The All row counts each row once.")
 
         window_names = {"total": "Total", **WINDOWS}
         cols, config = list(by), {}
@@ -413,7 +470,9 @@ def segment_summary(df: pd.DataFrame, col: str, title: str, key: str) -> None:
     splits = {k: v for k, v in SPLIT_LABELS.items() if v != col}
     split = st.selectbox(f"Split each {COL_LABELS[col].lower()} by", ["None", *splits], key=f"{key}_split")
     by = [col] + ([splits[split]] if split != "None" else [])
-    bd = group(df, by)
+    if "alert_rule" in by:
+        st.caption(RULE_OVERLAP_NOTE)
+    bd = group(for_group(df, by), by)
     bd["txn_share"] = bd["txn"] / bd.groupby(col)["txn"].transform("sum")
     st.dataframe(
         bd[by + ["txn", "txn_share", "alerts", "fraud", "alert_rate", "fpr", "precision"]],
@@ -485,7 +544,9 @@ with tab_tree:
         st.info("Pick at least one level for the tree.")
     else:
         levels = [SPLIT_LABELS[n] for n in level_names]
-        tree = build_tree(df, levels)
+        tree = build_tree(for_group(df, levels), levels)
+        if "alert_rule" in levels:
+            st.caption(RULE_OVERLAP_NOTE + " Here the boxes above the rule level add up rule mentions too.")
         size_col = {"Transactions": "txn", "Alerts": "alerts", "Fraud": "fraud"}[size_by]
         color_col = {"False positive rate": "fpr", "Alert rate": "alert_rate"}[color_by]
         cfmt = ".1%" if color_col == "fpr" else ".2%"
@@ -538,7 +599,7 @@ RATE_COLS = ("alert_rate", "fpr")
 
 def to_long(df: pd.DataFrame) -> pd.DataFrame:
     """One row per sheet row and time window, with that window's txn, alerts and fraud."""
-    keep = ["date", *SEGMENT_COLS, "alert_rule"]
+    keep = ["date", *SEGMENT_COLS, "alert_rule", "rules"]
     parts = [
         df[keep].assign(window=label, txn=df[f"txn_{k}"], alerts=df[f"alerts_{k}"], fraud=df[f"fraud_{k}"])
         for k, label in WINDOWS.items()
@@ -663,7 +724,12 @@ with tab_time:
         st.markdown("**Windows broken down by segment**")
         seg_pick = st.selectbox("Break down by", list(SPLIT_LABELS), index=3, key="time_split")
         scol = SPLIT_LABELS[seg_pick]
-        bd = group_long(lw, ["window", scol])
+        if scol == "alert_rule":
+            st.caption(RULE_OVERLAP_NOTE)
+            lr = to_long(rule_split(df))
+            bd = group_long(lr[lr["window"].isin(picked)], ["window", scol])
+        else:
+            bd = group_long(lw, ["window", scol])
         bd["window"] = bd["window"].astype(str)
         piv = bd.pivot(index=scol, columns="window", values=mcol)
         piv = piv[[w for w in picked if w in piv.columns]]
@@ -708,7 +774,7 @@ with tab_mom:
     # Same segment filters as the sidebar, but not the date range: both months are needed.
     seg_df = data[
         data["txn_source"].isin(f_src) & data["txn_status"].isin(f_status) & data["txn_type"].isin(f_type)
-        & data["device"].isin(f_device) & data["si_flag"].isin(f_si) & data["alert_rule"].isin(f_rule)
+        & data["device"].isin(f_device) & data["si_flag"].isin(f_si) & rule_mask(data)
     ]
     months = sorted(seg_df["month"].unique())
 
